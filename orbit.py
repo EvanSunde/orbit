@@ -3,7 +3,8 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu
 from engine import Orbit, os, Path, json
-from PySide6.QtCore import QObject, Slot, QUrl, QTimer
+import saves
+from PySide6.QtCore import QDir, QObject, Signal, Slot, QUrl, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -12,16 +13,69 @@ from PySide6.QtWebChannel import QWebChannel
 here = Path(__file__).resolve().parent
 
 
+def choose_prefix(parent):
+    picker = QFileDialog(
+        parent, "Choose a Wine prefix or Proton compatdata folder", str(Path.home())
+    )
+    picker.setOption(QFileDialog.DontUseNativeDialog)
+    picker.setFileMode(QFileDialog.Directory)
+    picker.setOption(QFileDialog.ShowDirsOnly)
+    picker.setFilter(picker.filter() | QDir.Hidden)
+    try:
+        if picker.exec():
+            return picker.selectedFiles()[0]
+    finally:
+        picker.deleteLater()
+
+
 class Bridge(QObject):
+    open_path = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.open_path.connect(self.show_folder)
+
+    @Slot(str)
+    def show_folder(self, path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def find_saves(self, i, show):
+        files = core.search_saves(i)
+        if not files:
+            return "No saves found yet. Open More to choose a location."
+        if show:
+            self.open_path.emit(str(next(iter(files.values()))))
+        return f"Found {len(files)} save files"
+
     @Slot(str, result=str)
     def call(self, payload):
         try:
             a, x = json.loads(payload)
             if a == "poll":
-                return json.dumps(core.snapshot())
-            if a == "config":
+                return core.ui_state(force=bool(x))
+            if a in ("browsePrefix", "browseDefault"):
+                path = choose_prefix(window)
+                if path:
+                    try:
+                        path = str(saves.existing_prefix(path))
+                    except ValueError as e:
+                        QMessageBox.warning(window, "Invalid prefix", str(e))
+                        return ""
+                    if a == "browsePrefix":
+                        return path
+                    if (
+                        QMessageBox.question(
+                            window,
+                            "Use this prefix?",
+                            f"{path}\n\nProton may modify this prefix. Back it up first. Games using the default and prefix tools will use it.",
+                        )
+                        == QMessageBox.Yes
+                    ):
+                        core.save(defaultPrefix=path)
+            elif a == "config":
                 core.save(**x)
-                core.tick()
+                if "selected" not in x:
+                    core.tick()
             elif a == "root":
                 directory = QFileDialog.getExistingDirectory(
                     window, "Select a folder containing game directories"
@@ -45,6 +99,8 @@ class Bridge(QObject):
                 if a == "add":
                     if not core.add(p, Path(p).stem, p):
                         core.notify("Already in library · check hidden games")
+                    else:
+                        core.tick()
                 elif a == "installer":
                     core.task("runtime", "Running installer", core.run, {}, [p])
                 else:
@@ -77,22 +133,26 @@ class Bridge(QObject):
                 )
                 if folder:
                     core.save(excluded=sorted(set(core.cfg["excluded"] + [folder])))
-            elif a in ("saves", "chooseSaves", "saveBackup"):
-                folder = core.save_folder(core.get(x))
-                if a == "chooseSaves" or not folder or not folder.is_dir():
-                    path = QFileDialog.getExistingDirectory(
-                        window, "Select this game's save folder"
+            elif a == "inspectSaves":
+                if "saveSearch" not in core.jobs and not core.closing:
+                    core.task(
+                        "saveSearch",
+                        "Checking saves",
+                        lambda: core.search_saves(x, quiet=True),
                     )
-                    if not path:
-                        return ""
+            elif a == "chooseSaves":
+                path = QFileDialog.getExistingDirectory(
+                    window, "Choose a folder containing only this game's saves"
+                )
+                if path:
+                    saves.validate_folder(path, core.base)
                     core.edit(x, saveDir=path)
-                    folder = core.save_folder(core.get(x))
-                if a == "saveBackup":
-                    core.task("runtime", "Backing up saves", core.backup_saves, x)
-                elif a == "saves":
-                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
-                else:
-                    core.notify("Saved location · " + str(folder))
+            elif a == "saveBackup":
+                core.task("runtime", "Backing up saves", core.backup_saves, x)
+            elif a in ("saves", "findSaves"):
+                core.task(
+                    "saveSearch", "Finding saves", self.find_saves, x, a == "saves"
+                )
             elif a == "play":
                 core.play(x)
             elif a == "quit":
@@ -140,6 +200,9 @@ class Desktop(QObject):
         self.signature = None
         self.exit_signal = False
         self.finished = False
+        self.motion = QTimer(self)
+        self.motion.setSingleShot(True)
+        self.motion.timeout.connect(self.window.hide)
         self.was_hidden = False
         self.quit_key = QShortcut(QKeySequence("Ctrl+Q"), window)
         self.quit_key.activated.connect(self.request_quit)
@@ -152,7 +215,25 @@ class Desktop(QObject):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self.restore()
 
+    def transition(self, opening):
+        if not isinstance(self.window, Window):
+            return
+        self.window.page().runJavaScript(
+            "window.orbitMotion?.(" + json.dumps(opening) + ")"
+        )
+
+    def hide_window(self):
+        if not isinstance(self.window, Window):
+            self.window.hide()
+            return
+        self.transition(False)
+        self.motion.start(165)
+
     def restore(self):
+        waking = self.motion.isActive()
+        self.motion.stop()
+        if waking or not self.window.isVisible() or self.window.isMinimized():
+            self.transition(True)
         if self.window.isMinimized():
             self.window.showNormal()
         else:
@@ -166,7 +247,7 @@ class Desktop(QObject):
             and QSystemTrayIcon.isSystemTrayAvailable()
             and self.core.cfg["closeToTray"]
         ):
-            self.window.hide()
+            self.hide_window()
             if not self.was_hidden:
                 self.was_hidden = True
                 self.tray.showMessage(
@@ -232,7 +313,7 @@ class Desktop(QObject):
         menu.clear()
         menu.addAction("Open Orbit", self.restore)
         if self.window.isVisible():
-            menu.addAction("Hide window", self.window.hide)
+            menu.addAction("Hide window", self.hide_window)
         if status:
             menu.addAction(
                 ("Playing · " if self.core.playing else "") + status.replace("&", "&&")
@@ -288,7 +369,11 @@ class Desktop(QObject):
             self.finished = True
             self.heartbeat.stop()
             self.tray.hide()
-            self.app.exit(0)
+            if isinstance(self.window, Window) and self.window.isVisible():
+                self.transition(False)
+                QTimer.singleShot(165, lambda: self.app.exit(0))
+            else:
+                self.app.exit(0)
             return
         available = QSystemTrayIcon.isSystemTrayAvailable()
         if self.core.tray_available != available:
@@ -358,6 +443,9 @@ if __name__ == "__main__":
     core = Orbit(base)
     window = Window()
     window.setAcceptDrops(False)
+    from PySide6.QtGui import QColor
+
+    window.page().setBackgroundColor(QColor("#090e16"))
     window.setWindowTitle("Orbit")
     window.setWindowIcon(QIcon(str(here / "orbit.svg")))
     window.resize(1280, 820)

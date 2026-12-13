@@ -6,7 +6,12 @@ const $ = (s) => document.querySelector(s),
       .replaceAll('"', "&quot;")
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;");
-const icon = (n) => (n ? '<img class="icon" src="icons/' + n + '.svg">' : "");
+const icon = (n) =>
+  n === "heart"
+    ? '<svg class="icon heart" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" stroke-linejoin="round" aria-hidden="true"><path d="M20.8 4.9a5.5 5.5 0 0 0-7.8 0L12 6l-1-1.1a5.5 5.5 0 1 0-7.8 7.8L12 21.5l8.8-8.8a5.5 5.5 0 0 0 0-7.8Z"/></svg>'
+    : n
+      ? '<img class="icon" src="icons/' + n + '.svg">'
+      : "";
 const btn = (t, a, i = "", c = "", disabled = false) =>
   '<button class="' +
   c +
@@ -91,12 +96,14 @@ const game = () => state.games.find((g) => g.id === selected),
   sessions = (i) => state.sessions.filter((s) => !i || s[0] === i),
   sum = (ss) => ss.reduce((n, s) => n + s[2], 0),
   total = (i) =>
-    sum(sessions(i)) +
-    state.games.reduce(
-      (sum, g) => sum + (!i || g.id === i ? g.priorSeconds || 0 : 0),
-      0,
-    ),
-  latest = (i) => sessions(i)[0]?.[1] || 0;
+    i ? totals.get(i) || 0 : [...totals.values()].reduce((a, b) => a + b, 0),
+  latest = (i) => playedAt.get(i) || 0;
+const totals = new Map(),
+  playedAt = new Map(),
+  titleCounts = new Map();
+let saveSelection,
+  inspectTimer,
+  inspection = "";
 function toast(m) {
   clearTimeout(timer);
   $("#toast").textContent = m;
@@ -110,7 +117,8 @@ function send(a, x = null, done = () => {}) {
   });
 }
 function poll() {
-  bridge.call('["poll",null]', (r) => {
+  bridge.call(JSON.stringify(["poll", !state]), (r) => {
+    if (!r) return;
     const data = JSON.parse(r);
     if (data.messages.length) toast(data.messages.join(" · "));
     if (last === r) return;
@@ -120,9 +128,22 @@ function poll() {
     busy = data.closing || !!data.jobs.runtime;
     runner = cfg.runner.split("/").pop();
     ready = data.versions.includes(cfg.runner) && data.tools["umu-run"];
+    titleCounts.clear();
+    totals.clear();
+    playedAt.clear();
+    for (const g of data.games) {
+      titleCounts.set(g.title, (titleCounts.get(g.title) || 0) + 1);
+      totals.set(g.id, g.priorSeconds || 0);
+    }
+    for (const [id, start, seconds] of data.sessions) {
+      totals.set(id, (totals.get(id) || 0) + seconds);
+      if (!playedAt.has(id)) playedAt.set(id, start);
+    }
     games = data.games.filter((g) => !g.hidden && !g.excluded);
     render();
     results();
+    if ($("#saveStatus") && game())
+      $("#saveStatus").innerHTML = saveStatus(game());
   });
 }
 const tool = (name, action, img, c = "") =>
@@ -180,10 +201,11 @@ function render() {
       [...filtered].sort((a, b) => latest(b.id) - latest(a.id))[0]?.id ||
       0;
   const g = game();
-  $("#brand").innerHTML =
-    '<img src="orbit.svg"><b>ORBIT</b><span></span>' +
-    tool("Add games", "plus", "plus");
-  $("#filters").innerHTML =
+  if (!$("#brand").childElementCount)
+    $("#brand").innerHTML =
+      '<img src="orbit.svg"><b>ORBIT</b><span></span>' +
+      tool("Add games", "plus", "plus");
+  const filters =
     "<strong>" +
     esc(genre || (starred ? "Favorites" : "Library")) +
     "</strong><small>" +
@@ -191,47 +213,85 @@ function render() {
     "</small><span></span>" +
     tool("Favorites", "stars", "heart", starred ? "on" : "") +
     tool("Sort and filter", "filters", "sliders-horizontal", genre ? "on" : "");
-  const rows = filtered
-    .map(
-      (o) =>
-        '<button title="' +
-        esc(o.title) +
-        '" data-a="game:' +
-        o.id +
-        '" class="entry ' +
-        (selected === o.id && page === "Library" ? "current" : "") +
-        '">' +
-        (o.cover || o.art
-          ? '<img class="thumb" src="' + esc(o.cover || o.art) + '">'
-          : '<span class="thumb">' + icon("gamepad-2") + "</span>") +
-        "<span>" +
-        esc(o.title) +
-        (games.some((v) => v.id !== o.id && v.title === o.title)
-          ? " · " + esc(o.released?.match(/\d{4}/)?.[0] || o.id)
-          : "") +
-        "</span>" +
-        (o.id === state.playing
-          ? icon("play")
-          : o.favorite
-            ? icon("heart")
-            : "") +
-        "</button>",
-    )
-    .join("");
-  if ($("nav").innerHTML !== rows)
-    $("nav").innerHTML =
-      rows ||
-      (games.length
-        ? "<p>No results</p>" + plain("Clear filters", "clear")
-        : "");
-  $("footer").innerHTML =
-    btn("Settings", "go:Settings", "settings", "tool") +
-    tool("Statistics", "go:Statistics", "chart-no-axes-column") +
-    tool("Scan folders", "scan", "refresh-cw");
+  const filterBar = $("#filters");
+  if (filterBar._html !== filters) {
+    filterBar.innerHTML = filters;
+    filterBar._html = filters;
+  }
+  // Keep existing thumbnails, hover, focus and scroll position during updates.
+  const nav = $("nav");
+  if (!filtered.length) {
+    nav.innerHTML = games.length
+      ? "<p>No results</p>" + plain("Clear filters", "clear")
+      : "";
+  } else {
+    if (nav.firstElementChild && !nav.firstElementChild.matches(".entry"))
+      nav.replaceChildren();
+    const existing = new Map(
+      Array.from(nav.children, (node) => [node.dataset.a, node]),
+    );
+    let cursor = nav.firstElementChild;
+    for (const o of filtered) {
+      const action = "game:" + o.id,
+        thumb = o.cover || o.art;
+      const title =
+        o.title +
+        (titleCounts.get(o.title) > 1
+          ? " · " + (o.released?.match(/\d{4}/)?.[0] || o.id)
+          : "");
+      const badge = o.id === state.playing ? "play" : o.favorite ? "heart" : "";
+      const node = existing.get(action) || document.createElement("button");
+      existing.delete(action);
+      node.dataset.a = action;
+      node.title = o.title;
+      node.classList.add("entry");
+      node.classList.toggle("current", selected === o.id && page === "Library");
+      if (node._thumb !== thumb || !node.firstChild) {
+        node.innerHTML =
+          (thumb
+            ? '<img class="thumb" loading="lazy" src="' + esc(thumb) + '">'
+            : '<span class="thumb">' + icon("gamepad-2") + "</span>") +
+          "<span></span>";
+        node._thumb = thumb;
+        node._badge = "";
+      }
+      if (node.children[1].textContent !== title)
+        node.children[1].textContent = title;
+      if (node._badge !== badge) {
+        node.children[2]?.remove();
+        if (badge) node.insertAdjacentHTML("beforeend", icon(badge));
+        node._badge = badge;
+      }
+      if (node !== cursor) nav.insertBefore(node, cursor);
+      cursor = node.nextElementSibling;
+    }
+    for (const node of existing.values()) node.remove();
+  }
+  if (!$("footer").childElementCount)
+    $("footer").innerHTML =
+      btn("Settings", "go:Settings", "settings", "tool") +
+      tool("Statistics", "go:Statistics", "chart-no-axes-column") +
+      tool("Scan folders", "scan", "refresh-cw");
   $("#job").textContent = Object.entries(state.jobs)
-    .filter(([k]) => k !== "runtime" || !state.playing)
+    .filter(([k]) => k !== "saveSearch" && (k !== "runtime" || !state.playing))
     .map(([, v]) => v)
     .join(" · ");
+  const modelKey = JSON.stringify([
+    g?.id,
+    g?.title,
+    g?.steam,
+    g?.gog,
+    g?.prefix,
+    g?.isolated,
+    g?.saveDir,
+    g?.path,
+    cfg.defaultPrefix,
+  ]);
+  if (inspection !== modelKey) {
+    inspection = modelKey;
+    clearTimeout(inspectTimer);
+    if (g) inspectTimer = setTimeout(() => send("inspectSaves", g.id), 650);
+  }
   const key = g?.art || "none";
   if (key !== sceneKey) {
     sceneKey = key;
@@ -272,7 +332,7 @@ function render() {
       Prefixes: prefixes,
       Statistics: stats,
     };
-    $("section").innerHTML =
+    const prefs =
       '<div class="prefs"><div class="row tabs">' +
       tool("Library", "go:Library", "chevron-left") +
       Object.keys(views)
@@ -282,18 +342,28 @@ function render() {
       views[page]() +
       plain("Open logs", "open:logs", "logs") +
       "</div>";
-    gameKey = "";
+    if (gameKey !== prefs) {
+      $("section").innerHTML = prefs;
+      gameKey = prefs;
+    }
     return;
   }
   const next = JSON.stringify([
-    g,
+    g
+      ? {
+          ...g,
+          saveLocations: null,
+          saveCount: null,
+          candidates: g.candidates?.length,
+        }
+      : g,
     state.playing === selected ? 0 : total(selected),
     latest(selected),
     !!busy,
     state.playing,
     cfg.online,
     cfg.setup,
-    games.length,
+    g ? true : games.length,
     ready,
   ]);
   if (gameKey !== next) {
@@ -464,7 +534,8 @@ function go(p) {
 function choose(id) {
   selected = id;
   go("Library");
-  send("config", { selected: id });
+  clearTimeout(saveSelection);
+  saveSelection = setTimeout(() => send("config", { selected: id }), 180);
 }
 function gallery(n) {
   shot = (n + game().shots.length) % game().shots.length;
@@ -607,24 +678,53 @@ function runners() {
 function prefixes() {
   return (
     panel(
-      "Shared prefix",
-      para(
-        "Windows games share one environment by default. Run only trusted programs. Prefix changes affect all games using it.",
-      ) +
+      "Default Wine prefix",
+      para(cfg.defaultPrefix || state.managedPrefix) +
+        '<div class="flex">' +
+        btn(
+          "Choose existing prefix",
+          "browseDefault",
+          "folder-open",
+          "",
+          busy,
+        ) +
+        (cfg.defaultPrefix
+          ? btn("Use Orbit shared", "resetDefault", "undo-2", "", busy)
+          : "") +
+        "</div>" +
+        (cfg.defaultPrefix
+          ? para(
+              "External prefix. Back it up separately before using Proton or installing dependencies.",
+            )
+          : "") +
+        para(
+          "Windows games share one environment by default. Run only trusted programs. Prefix changes affect all games using it.",
+        ) +
         line(
           "Status",
-          badge(state.ready ? "Initialized" : "Not created", state.ready),
+          badge(
+            cfg.defaultPrefix
+              ? "External"
+              : state.ready
+                ? "Initialized"
+                : "Not created",
+            !!cfg.defaultPrefix || state.ready,
+          ),
         ) +
         '<div class="flex">' +
         primary("Initialize", "init", "layers", busy || !ready) +
-        btn("Browse", "open:prefixes/shared", "folder-open") +
+        btn(
+          "Open folder",
+          "open:" + (cfg.defaultPrefix || state.managedPrefix),
+          "folder-open",
+        ) +
         btn("Run installer", "installer", "play", "", busy || !ready) +
         "</div>",
     ) +
     panel(
       "Dependencies",
       para(
-        "Install a Winetricks component in the shared prefix. Back up first. Some components can conflict.",
+        "Install a Winetricks component in the default prefix. Back up first. Some components can conflict.",
       ) +
         '<div class="flex"><select id="verb">' +
         options(
@@ -643,8 +743,12 @@ function prefixes() {
         "</div>",
     ) +
     panel(
-      "Backups",
-      toggle("Back up before global runner changes", "backup", cfg.backup) +
+      "Orbit shared prefix backups",
+      toggle(
+        "Back up Orbit shared before global runner changes",
+        "backup",
+        cfg.backup,
+      ) +
         '<div class="flex">' +
         btn("Create backup", "backup", "download", "", busy || !state.ready) +
         btn("Browse backups", "open:backups", "folder-open") +
@@ -683,6 +787,17 @@ function settings() {
           .join(""),
     ) +
     panel(
+      "Game saves",
+      toggle(
+        "Automatically back up changed saves after playing",
+        "autoSaves",
+        cfg.autoSaves,
+      ) +
+        para(
+          "Searches local save paths in the active prefix or Linux profile. ZIP backups stay on this computer.",
+        ),
+    ) +
+    panel(
       "Desktop",
       toggle("Close window to system tray", "closeToTray", cfg.closeToTray) +
         para(
@@ -713,6 +828,23 @@ function settings() {
     )
   );
 }
+function saveStatus(g) {
+  const dirs = g.saveLocations || [];
+  return (
+    para(
+      state.jobs.saveSearch
+        ? "Searching for saves…"
+        : g.saveCount === 0
+          ? "No saves detected. Try again after saving in-game."
+          : g.saveCount
+            ? g.saveCount + " files found"
+            : "Search for save files in this game’s profile.",
+    ) +
+    dirs
+      .map((d) => line(esc(d), tool("Open folder", "open:" + d, "folder-open")))
+      .join("")
+  );
+}
 function modal(title, body) {
   dialog.innerHTML =
     line("<h2>" + esc(title) + "</h2>", plain("", "close", "x")) + body;
@@ -726,6 +858,27 @@ function edit() {
     btn("Find artwork and editions", "find", "images") +
       field("Title", "title", g.title) +
       field("Executable", "path", g.path, "exe") +
+      '<div class="field">Wine prefix<div class="row"><select id="prefixMode">' +
+      options(
+        [
+          ["default", "Default"],
+          ["isolated", "Isolated"],
+          ["custom", "Custom"],
+        ],
+        g.prefix ? "custom" : g.isolated ? "isolated" : "default",
+      ) +
+      "</select>" +
+      btn("Browse…", "browsePrefix", "folder-open") +
+      '</div><small id="prefixPath" data-value="' +
+      esc(g.prefix || "") +
+      '"></small></div>' +
+      toggle(
+        "Back up saves after playing",
+        "autoGame",
+        g.autoSaves !== false,
+        true,
+      ) +
+      "<details><summary>Library details</summary>" +
       field(
         "Hours played outside Orbit",
         "priorHours",
@@ -736,7 +889,7 @@ function edit() {
       field("Genres (comma separated)", "genreEdit", g.genre) +
       field("Collection", "collection", g.collection) +
       "</div>" +
-      "<details><summary>Launch options</summary>" +
+      "</details><details><summary>Launch options</summary>" +
       field("Working directory (optional)", "cwd", g.cwd) +
       field("Launch arguments", "args", g.args) +
       '<label class="field">Environment variables, one NAME=value per line<textarea id="env">' +
@@ -749,7 +902,6 @@ function edit() {
       "</select></label>" +
       field("UMU game ID for compatibility fixes (optional)", "umu", g.umu) +
       [
-        ["isolated", "Use isolated prefix"],
         ["mode", "GameMode"],
         ["hud", "MangoHud"],
         ["scope", "Gamescope fullscreen"],
@@ -759,6 +911,7 @@ function edit() {
       '</details><div class="flex">' +
       primary("Save changes", "save", "check") +
       "</div>" +
+      "<details><summary>Match by Steam ID</summary>" +
       panel(
         "Steam metadata",
         field(
@@ -767,15 +920,27 @@ function edit() {
           g.steam,
         ) +
           para("Matching replaces saved metadata. Save other edits first.") +
-          btn("Match on GOG and Steam", "match", "search"),
-      ),
+          btn("Match on Steam", "match", "search"),
+      ) +
+      "</details>",
   );
+}
+function prefixLabel() {
+  const mode = $("#prefixMode").value,
+    p = $("#prefixPath");
+  p.textContent =
+    mode === "custom"
+      ? (p.dataset.value || "Choose an existing prefix.") +
+        " · Proton may modify its files."
+      : mode === "isolated"
+        ? "Orbit will use a separate prefix for this game."
+        : cfg.defaultPrefix || state.managedPrefix;
 }
 function setup() {
   modal(
     "Set up Orbit",
     para(
-      "Download the latest eligible GE-Proton release from GitHub and initialize the shared prefix with UMU. The first run may download several gigabytes including the runtime.",
+      "Download the latest eligible GE-Proton release from GitHub and initialize the default prefix with UMU. The first run may download several gigabytes including the runtime.",
     ) +
       line(
         "UMU Launcher",
@@ -806,10 +971,24 @@ document.addEventListener("click", (e) => {
   if (!el) return;
   let [a, ...parts] = el.dataset.a.split(":"),
     x = parts.join(":");
-  const close = () => dialog.close(),
+  const close = closeDialog,
     val = (id) => $("#" + id).value.trim(),
     checked = (id) => $("#" + id).checked;
-  if (a === "find") findGame();
+  if (a === "browsePrefix")
+    send(a, null, (path) => {
+      if (path) {
+        $("#prefixMode").value = "custom";
+        $("#prefixPath").dataset.value = path;
+        prefixLabel();
+      }
+    });
+  else if (a === "resetDefault") send("config", { defaultPrefix: "" });
+  else if (a === "findSaves") {
+    send(a, selected);
+  } else if (a === "autoFolder") {
+    close();
+    send("edit", { id: selected, saveDir: "" });
+  } else if (a === "find") findGame();
   else if (a === "lookup" || a === "restart") {
     const term =
       a === "restart" ? game().original || game().title : val("term");
@@ -885,17 +1064,25 @@ document.addEventListener("click", (e) => {
         "</div>" +
         panel(
           "Game saves",
-          para(
-            g.saveDir ||
-              "Detect automatically or choose the save directory once.",
-          ) +
+          '<div id="saveStatus">' +
+            saveStatus(g) +
+            "</div>" +
             '<div class="flex">' +
+            btn("Search now", "findSaves", "search") +
             btn("Choose folder", "chooseSaves", "folder-search") +
+            (g.saveDir ? btn("Use automatic detection", "autoFolder") : "") +
             (g.lastBackup
               ? btn("View backups", "open:save-backups/" + selected, "archive")
               : "") +
             "</div>" +
-            para(g.lastBackup || ""),
+            para(
+              (g.lastBackup
+                ? "Last backup · " + g.lastBackup
+                : "No backups yet") +
+                (cfg.autoSaves && g.autoSaves !== false
+                  ? " · Auto backup on"
+                  : " · Auto backup off"),
+            ),
         ) +
         para(g.developer || "") +
         para(g.path),
@@ -924,6 +1111,7 @@ document.addEventListener("click", (e) => {
   } else if (a === "edit") {
     selected = +x;
     edit();
+    prefixLabel();
   } else if (a === "save") {
     let fields = { id: selected, genre: val("genreEdit"), matched: true };
     for (let k of [
@@ -938,7 +1126,15 @@ document.addEventListener("click", (e) => {
       "umu",
     ])
       fields[k] = val(k);
-    for (let k of ["isolated", "mode", "hud", "scope"]) fields[k] = checked(k);
+    fields.prefix =
+      val("prefixMode") === "custom" ? $("#prefixPath").dataset.value : "";
+    if (val("prefixMode") === "custom" && !fields.prefix) {
+      $("#prefixPath").textContent = "Browse to select an existing prefix.";
+      return;
+    }
+    fields.isolated = val("prefixMode") === "isolated";
+    fields.autoSaves = checked("autoGame");
+    for (let k of ["mode", "hud", "scope"]) fields[k] = checked(k);
     if (
       !fields.title ||
       !fields.path.startsWith("/") ||
@@ -977,9 +1173,12 @@ document.addEventListener("click", (e) => {
     send(a, null, (r) => {
       if (r) $(a === "art" ? "#art" : "#path").value = r;
     });
-  else if (a === "favorite")
-    send("edit", { id: selected, favorite: !game().favorite });
-  else if (a === "hide") {
+  else if (a === "favorite") {
+    const next = !game().favorite;
+    el.classList.toggle("on", next);
+    el.setAttribute("aria-pressed", String(next));
+    send("edit", { id: selected, favorite: next });
+  } else if (a === "hide") {
     close();
     go("Library");
     send("edit", { id: selected, hidden: true });
@@ -1007,6 +1206,7 @@ document.addEventListener("click", (e) => {
   } else send(a, x);
 });
 document.addEventListener("change", (e) => {
+  if (e.target.id === "prefixMode") prefixLabel();
   const k = e.target.dataset.config;
   if (k) send("config", { [k]: e.target.checked });
   if (e.target.id === "genre") {
@@ -1072,7 +1272,12 @@ $("nav").oncontextmenu = (e) => {
 new QWebChannel(qt.webChannelTransport, (ch) => {
   bridge = ch.objects.orbit;
   poll();
-  setInterval(poll, 750);
+  setInterval(() => {
+    if (!document.hidden) poll();
+  }, 400);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) poll();
+  });
 });
 let resultKey = "",
   padIndex = 0;
@@ -1154,7 +1359,7 @@ window.orbitPad = (key) => {
   if (!state || state.playing) return;
   document.body.classList.add("pad");
   if (key === "back") {
-    if (dialog.open) dialog.close();
+    if (dialog.open) closeDialog();
     else go("Library");
     return;
   }
@@ -1165,7 +1370,11 @@ window.orbitPad = (key) => {
   const library = !dialog.open && page === "Library" && game();
   if (library) {
     if (key === "favorite") return $(".controls [data-a=favorite]").click();
-    if (key === "options") return edit();
+    if (key === "options") {
+      edit();
+      prefixLabel();
+      return;
+    }
     if (key === "menu") return go("Settings");
     if (key === "up" || key === "down") {
       padIndex = 0;
@@ -1258,3 +1467,32 @@ for (const event of [
     () => hint.classList.remove("visible"),
     true,
   );
+
+function closeDialog() {
+  if (!dialog.open) return;
+  if (matchMedia("(prefers-reduced-motion:reduce)").matches) {
+    dialog.close();
+    return;
+  }
+  const a = dialog.animate(
+    [
+      { opacity: 1, transform: "none" },
+      { opacity: 0, transform: "translateY(6px) scale(.985)" },
+    ],
+    { duration: 120, easing: "ease-in" },
+  );
+  a.onfinish = () => dialog.close();
+}
+dialog.addEventListener("cancel", (e) => {
+  e.preventDefault();
+  closeDialog();
+});
+window.orbitMotion = (opening) => {
+  document.body.classList.toggle("leaving", !opening);
+  if (opening) {
+    document.body.classList.remove("arrive");
+    void document.body.offsetHeight;
+    document.body.classList.add("arrive");
+  }
+};
+window.orbitMotion(true);

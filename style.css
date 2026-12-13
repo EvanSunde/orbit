@@ -932,3 +932,92 @@ button.tool[data-a="saves"]:hover .icon {
 body:has(#pending:not(:empty)) #job {
   display: none;
 }
+/* Keep transitions in the compositor, including on Wayland. */
+.icon.heart {
+  filter: none;
+  fill: transparent;
+  color: #e6e9ee;
+  transition:
+    fill 0.15s ease,
+    color 0.15s ease,
+    transform 0.16s ease;
+}
+.entry .heart,
+.on .heart {
+  color: #ff6285;
+  fill: currentColor;
+  opacity: 1;
+}
+.controls .tool[data-a="favorite"].on,
+#filters .tool[data-a="stars"].on {
+  background: #101522a8;
+  border-color: #ffffff26;
+}
+#prefixPath {
+  overflow-wrap: anywhere;
+}
+#prefixMode {
+  flex: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .arrive:not(.leaving) main {
+    animation: orbit-in 0.32s cubic-bezier(0.19, 1, 0.22, 1) both;
+  }
+  .arrive:not(.leaving) aside {
+    animation: rail-in 0.28s cubic-bezier(0.19, 1, 0.22, 1) both;
+  }
+  .leaving {
+    pointer-events: none;
+    animation: orbit-out 0.15s cubic-bezier(0.4, 0, 0.8, 0.4) both;
+  }
+  .on .heart {
+    animation: beat 0.25s ease-out;
+  }
+  dialog[open]::backdrop {
+    animation: appear 0.18s ease-out;
+  }
+  .prefs {
+    animation: enter 0.22s ease-out;
+  }
+}
+@keyframes beat {
+  0% {
+    transform: scale(0.72);
+  }
+  55% {
+    transform: scale(1.22);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@keyframes orbit-in {
+  from {
+    opacity: 0;
+    transform: translateY(9px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes rail-in {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes orbit-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(9px) scale(0.98);
+  }
+}

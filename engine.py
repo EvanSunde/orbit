@@ -1,3 +1,4 @@
+import saves
 from concurrent.futures import ThreadPoolExecutor
 import os, re, shlex, shutil, sqlite3, json, time, hashlib, subprocess, tarfile, tempfile, threading
 from pathlib import Path
@@ -7,7 +8,7 @@ from urllib.parse import urlencode
 
 def fetch(url):
     return urlopen(
-        Request(url, headers={"User-Agent": "Orbit-Launcher/0.4"}),
+        Request(url, headers={"User-Agent": "Orbit-Launcher/0.5"}),
         timeout=8 if "github" not in url else 25,
     )
 
@@ -162,7 +163,7 @@ def metadata(title, appid=""):
     )
 
 
-import html, zipfile
+import html
 from difflib import SequenceMatcher
 from functools import lru_cache
 
@@ -346,6 +347,8 @@ class Orbit:
             auto=False,
             watch=True,
             closeToTray=True,
+            defaultPrefix="",
+            autoSaves=True,
             online=True,
             excluded=[],
             setup=False,
@@ -379,7 +382,7 @@ class Orbit:
         g = self.get(i)
         if g["hidden"] or excluded(g["path"], self.cfg["excluded"]):
             raise ValueError("Game is no longer in the library")
-        self.task("runtime", "Launching", self.run, g)
+        self.task("runtime", "Launching", self.play_session, g)
 
     def tray_games(self):
         with self.lock:
@@ -412,6 +415,10 @@ class Orbit:
 
     def save(self, **values):
         with self.lock:
+            if "defaultPrefix" in values and "runtime" in self.jobs:
+                raise ValueError(
+                    "Wait for the current task before changing the prefix."
+                )
             if "excluded" in values:
                 self.tray_revision += 1
             for k, v in values.items():
@@ -460,6 +467,10 @@ class Orbit:
 
     def edit(self, i, **fields):
         with self.lock:
+            if fields.keys() & {"prefix", "isolated", "path", "saveDir"}:
+                if self.playing == i:
+                    raise ValueError("Finish playing before changing game settings.")
+                fields.update(saveLocations=[], saveCount=None)
             if fields.keys() & {"favorite", "title", "hidden", "path", "released"}:
                 self.tray_revision += 1
             data = json.loads(
@@ -499,6 +510,8 @@ class Orbit:
                 if self.closing:
                     break
                 count += self.add(*entry)
+        if count and "scan" in self.jobs and self.cfg["online"]:
+            self.tick()
         if manual or count:
             return f"Scan complete · {count} new games"
 
@@ -543,7 +556,7 @@ class Orbit:
                     ) as tmp:
                         tmp.write(raw)
                     Path(tmp.name).replace(file)
-                if preview and key in ("art", "cover"):
+                if preview and key in ("art", "cover", "logo"):
                     preview(key, file.as_uri())
                 return file.as_uri()
             except Exception:
@@ -584,6 +597,21 @@ class Orbit:
         try:
             title = query or g.get("original") or g["title"]
             upgrade = not manual and (g.get("steam") or g.get("gog"))
+            if not manual and not upgrade and not g.get("paused"):
+                entry = saves.record({"title": clean_title(title)})
+                if (
+                    entry
+                    and entry[1]
+                    and not (
+                        year(title) and year(title) not in normal(clean_title(title))
+                    )
+                ):
+                    try:
+                        fast = steam_details(entry[1])
+                        if fast and normal(fast["title"]) == normal(clean_title(title)):
+                            choice = {"steam": entry[1]}
+                    except Exception:
+                        pass
             if choice is None and not upgrade:
                 items = lookup(clean_title(title))
                 put(candidates=items, searchTerm=title)
@@ -685,76 +713,132 @@ class Orbit:
             ):
                 self.refresh(g["id"])
 
-        items = sorted(self.games(), key=lambda g: g["id"] != self.cfg.get("selected"))
-        with ThreadPoolExecutor(3) as pool:
-            list(pool.map(worker, items))
+        saves.catalog()
+        queue = {g["id"]: g for g in self.games() if pending(g)}
 
-    def save_folder(self, g):
-        if g.get("saveDir"):
-            return Path(g["saveDir"])
-        folder = Path(g["path"]).parent
+        def next_game():
+            while queue and self.cfg["online"] and not self.closing:
+                with self.lock:
+                    if not queue:
+                        return
+                    selected = self.cfg.get("selected")
+                    g = queue.pop(selected if selected in queue else next(iter(queue)))
+                worker(g)
+
+        with ThreadPoolExecutor(4) as pool:
+            jobs = [pool.submit(next_game) for _ in range(min(4, len(queue)))]
+            for job in jobs:
+                job.result()
+
+    def prefix_for(self, g):
+        if g.get("prefix"):
+            return saves.existing_prefix(g["prefix"])
+        if g.get("isolated"):
+            return self.base / "prefixes" / str(g["id"])
+        if self.cfg["defaultPrefix"]:
+            return saves.existing_prefix(self.cfg["defaultPrefix"])
+        return self.shared
+
+    def save_files(self, g):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT location FROM games WHERE id=?", (g["id"],)
+            ).fetchone()
+        base = Path(row[0]) if row and Path(row[0]).is_dir() else Path(g["path"]).parent
         prefix = (
-            self.base / "prefixes" / str(g["id"]) if g.get("isolated") else self.shared
+            self.prefix_for(g)
+            if not g.get("saveDir") and g["path"].lower().endswith(".exe")
+            else self.shared
         )
-        user = prefix / "drive_c/users/steamuser"
-        roots = [
-            user / "Documents/My Games",
-            user / "Saved Games",
-            user / "Documents",
-            user / "AppData/Local",
-            user / "AppData/Roaming",
-            user / "AppData/LocalLow",
-            Path.home() / ".local/share",
-            Path.home() / ".config/unity3d",
-        ]
-        candidates = [
-            folder / x
-            for x in (
-                "Saves",
-                "saves",
-                "Save",
-                "save",
-                "Saved/SaveGames",
-                "UserData/Saves",
-            )
-        ]
-        names = {normal(g["title"]), normal(g.get("original", ""))} - {""}
-        for root in roots:
-            if root.is_dir():
-                try:
-                    candidates.extend(
-                        p for p in root.iterdir() if normal(p.name) in names
-                    )
-                except OSError:
-                    continue
-        for p in candidates:
-            if p.is_dir():
-                return p / "Saved/SaveGames" if (p / "Saved/SaveGames").is_dir() else p
+        if g.get("saveDir"):
+            saves.validate_folder(g["saveDir"], self.base)
+        return saves.discover(g, prefix, base)
 
-    def backup_saves(self, i):
+    def search_saves(self, i, quiet=False):
+        files = self.save_files(self.get(i))
+        locations = sorted({str(p) for p in files.values()})
         g = self.get(i)
-        root = self.save_folder(g)
-        if not root or not root.is_dir():
-            raise ValueError("Select an existing save folder first")
-        root = root.resolve()
+        if g.get("saveLocations") != locations or g.get("saveCount") != len(files):
+            self.edit(i, saveLocations=locations, saveCount=len(files))
+        if not quiet:
+            return files
+
+    def backup_saves(self, i, auto=False):
+        files = self.search_saves(i)
+        if not files:
+            if auto:
+                return
+            raise ValueError(
+                "No saves detected. Try again after saving in-game or select a folder under More."
+            )
         dest = self.base / "save-backups" / str(i)
-        if dest.resolve().is_relative_to(root) or root.is_relative_to(
-            (self.base / "save-backups").resolve()
-        ):
-            raise ValueError("Choose only the game save directory")
-        dest.mkdir(exist_ok=True, parents=True)
-        name = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns()%1000000}.zip"
-        with tempfile.TemporaryDirectory(dir=dest) as tmp:
-            archive = Path(tmp) / name
-            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
-                for p in root.rglob("*"):
-                    if not p.is_symlink() and p.is_file():
-                        out.write(p, p.relative_to(root))
-                if not out.namelist():
-                    raise ValueError("No save files found")
-            archive.rename(dest / name)
-        self.edit(i, lastBackup=name)
-        return "Save backup created · " + name
+        result = saves.archive(files, dest, self.get(i), auto)
+        if not result:
+            return
+        name, digest = result
+        self.edit(i, lastBackup=name, saveHash=digest)
+        return f"Backed up {len(files)} save files · {name}"
+
+    def play_session(self, g):
+        try:
+            return self.run(g)
+        finally:
+            with self.lock:
+                launched = self.playing == g["id"]
+                self.playing = None
+                self.tray_revision += 1
+            if self.cfg["autoSaves"] and g.get("autoSaves", True) and launched:
+                self.jobs["runtime"] = "Checking saves · " + g["title"]
+                try:
+                    msg = self.backup_saves(g["id"], True)
+                    if msg:
+                        self.notify(msg)
+                except Exception as e:
+                    self.notify(f"Save backup failed · {e}")
+
+    def ui_state(self, force=False):
+        """Avoid querying and serializing a whole library on idle UI ticks."""
+        with self.lock:
+            revision = (
+                self.db.total_changes,
+                tuple(self.jobs.items()),
+                self.playing,
+                self.tray_available,
+                self.closing,
+                self.gpu,
+                int(time.monotonic() / 20),
+            )
+            if (
+                not force
+                and not self.messages
+                and revision == getattr(self, "_revision", None)
+            ):
+                return ""
+            self._revision = revision
+            snapshot = self.snapshot()
+        for game in snapshot["games"]:
+            for k in ("previous", "gogSource", "stamp", "saveHash"):
+                if k == "previous":
+                    game[k] = bool(game.get(k))
+                else:
+                    game.pop(k, None)
+            if game.get("candidates"):
+                game["candidates"] = [
+                    {
+                        k: c[k]
+                        for k in (
+                            "title",
+                            "steam",
+                            "gog",
+                            "released",
+                            "developer",
+                            "genre",
+                        )
+                        if k in c
+                    }
+                    for c in game["candidates"]
+                ]
+        return json.dumps(snapshot)
 
     def versions(self):
         folders = [
@@ -844,11 +928,7 @@ class Orbit:
             runner = g.get("runner") or self.cfg["runner"]
             if runner not in self.versions():
                 raise ValueError("Choose or download GE-Proton in Runners")
-            prefix = (
-                self.shared
-                if not g.get("isolated")
-                else self.base / "prefixes" / str(g["id"])
-            )
+            prefix = self.prefix_for(g)
             prefix.mkdir(exist_ok=True)
             env.update(
                 WINEPREFIX=str(prefix),
@@ -942,6 +1022,7 @@ class Orbit:
         with self.lock:
             messages, self.messages = self.messages, []
             return dict(
+                managedPrefix=str(self.shared),
                 cfg=self.cfg.copy(),
                 closing=self.closing,
                 tray=self.tray_available,
