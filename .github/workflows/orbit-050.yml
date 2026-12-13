@@ -1,0 +1,20 @@
+name: Publish Orbit 0.5.0
+on:
+  push:
+    branches: [publish-orbit-0.5.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify and publish the Arch package
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create v0.5.0 orbit-launcher-0.5.0-1-x86_64.pkg.tar.zst orbit-source.tar.gz SHA256SUMS --repo EvanSunde/orbit --target 261978f87f438913a83e243b0bf73eb9ab74830a --title "Orbit 0.5.0" --notes-file release.md
