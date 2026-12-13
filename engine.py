@@ -7,7 +7,8 @@ from urllib.parse import urlencode
 
 def fetch(url):
     return urlopen(
-        Request(url, headers={"User-Agent": "Orbit-Launcher/0.1"}), timeout=25
+        Request(url, headers={"User-Agent": "Orbit-Launcher/0.3"}),
+        timeout=8 if "github" not in url else 25,
     )
 
 
@@ -79,13 +80,16 @@ def candidate(p):
     return False
 
 
-def discover(root):
+def discover(root, folders=()):
+    if excluded(root, folders):
+        return
     groups = {}
     for d, dirs, files in os.walk(root):
         dirs[:] = [
             x
             for x in dirs
-            if not x.startswith(".")
+            if not excluded(Path(d) / x, folders)
+            and not x.startswith(".")
             and x.lower()
             not in {
                 "drive_c",
@@ -156,6 +160,168 @@ def metadata(title, appid=""):
     )
 
 
+import html, zipfile
+from difflib import SequenceMatcher
+from functools import lru_cache
+
+
+def clean_title(title):
+    return re.sub(
+        r"(?i)\s+(?:v\d+\..*|win64 shipping|x64|x86)$",
+        "",
+        re.sub(r"[._]+", " ", re.sub(r"\s*[\[(](?:19|20)\d\d[\])]", "", title)),
+    ).strip()
+
+
+def year(text):
+    m = re.search(r"\b(?:19|20)\d{2}\b", text or "")
+    return m.group() if m else ""
+
+
+def gog_search(q):
+    data = api(
+        "https://catalog.gog.com/v1/catalog?"
+        + urlencode(
+            dict(
+                query=q, limit=12, countryCode="US", locale="en-US", currencyCode="USD"
+            )
+        )
+    )
+    result = []
+    for p in data["products"]:
+        if p.get("productType") != "game":
+            continue
+        result.append(
+            dict(
+                title=p["title"],
+                gog=str(p["id"]),
+                released=p.get("releaseDate") or "",
+                developer=", ".join(p.get("developers", [])),
+                genre=", ".join(t["name"] for t in p.get("genres", [])),
+                image=p.get("coverHorizontal") or "",
+                sources=dict(
+                    art=p.get("galaxyBackgroundImage") or "",
+                    cover=p.get("coverVertical") or "",
+                    logo=p.get("logo") or "",
+                ),
+                shots=[
+                    u.replace("_{formatter}", "") for u in p.get("screenshots", [])[:4]
+                ],
+            )
+        )
+    return result
+
+
+def steam_search(q):
+    data = api(
+        "https://store.steampowered.com/api/storesearch/?"
+        + urlencode(dict(term=q, l="english", cc="US"))
+    )
+    return [
+        dict(title=x["name"], steam=str(x["id"]))
+        for x in data["items"]
+        if x.get("type") == "app"
+    ]
+
+
+def lookup(q):
+    items = []
+    errors = []
+    with ThreadPoolExecutor(2) as pool:
+        for job in [pool.submit(f, q) for f in (gog_search, steam_search)]:
+            try:
+                items.extend(job.result())
+            except Exception as e:
+                errors.append(e)
+    if len(errors) == 2:
+        raise errors[0]
+    return sorted(
+        items,
+        key=lambda x: SequenceMatcher(None, normal(q), normal(x["title"])).ratio(),
+        reverse=True,
+    )[:10]
+
+
+def match_choice(title, items):
+    q = normal(clean_title(title))
+    exact = [x for x in items if normal(x["title"]) == q]
+    # Never silently pick between different releases.
+    if year(title) and year(title) not in q:
+        exact = [x for x in exact if year(x.get("released")) == year(title)]
+    if len(exact) == 1:
+        return exact[0]
+    if (
+        len(exact) == 2
+        and sum(bool(x.get("gog")) for x in exact) == 1
+        and len({year(x.get("released")) for x in exact}) == 1
+        and year(exact[0].get("released"))
+    ):
+        return next(x for x in exact if x.get("gog"))
+
+
+@lru_cache(maxsize=128)
+def steam_details(appid):
+    return metadata("", appid)
+
+
+def enrich(item):
+    if item.get("steam"):
+        return dict(steam_details(item["steam"]))
+    info = item.copy()
+    try:
+        desc = api(
+            "https://api.gog.com/products/" + item["gog"] + "?expand=description"
+        )["description"]
+        text = html.unescape(
+            re.sub("<[^>]+>", " ", desc.get("lead") or desc.get("full") or "")
+        )
+        text = " ".join(text.split())
+        if len(text) > 340:
+            end = text.rfind(". ", 120, 340)
+            text = text[: end + 1] if end > 0 else text[:335].rsplit(" ", 1)[0] + "…"
+        info["description"] = text
+    except Exception:
+        pass
+    return info
+
+
+META = (
+    "title",
+    "steam",
+    "gog",
+    "genre",
+    "description",
+    "developer",
+    "released",
+    "art",
+    "cover",
+    "logo",
+    "shots",
+    "mediaVersion",
+)
+
+
+def fields(g):
+    return {k: g.get(k, [] if k == "shots" else "") for k in META}
+
+
+def excluded(path, folders):
+    return any(Path(path).is_relative_to(folder) for folder in folders)
+
+
+def pending(g):
+    if (
+        g.get("looking")
+        or g.get("hidden")
+        or g.get("paused")
+        or g.get("retry", 0) > time.time()
+    ):
+        return False
+    if g.get("steam") or g.get("gog"):
+        return not g.get("mediaVersion") or not g.get("art")
+    return not g.get("reviewed")
+
+
 class Orbit:
     def __init__(self, base):
         self.base = base
@@ -177,7 +343,8 @@ class Orbit:
             runner="",
             auto=False,
             watch=True,
-            online=False,
+            online=True,
+            excluded=[],
             setup=False,
             latest="",
             checked=0,
@@ -192,6 +359,9 @@ class Orbit:
         self.scanned = 0
         self.attempt = 0
         self.gpu = ""
+        for g in self.games():
+            if g.get("looking"):
+                self.edit(g["id"], looking=False)
 
     def save(self, **values):
         with self.lock:
@@ -265,13 +435,13 @@ class Orbit:
     def scan(self, manual=False):
         count = 0
         for root in self.cfg["roots"]:
-            for entry in discover(Path(root)):
+            for entry in discover(Path(root), self.cfg["excluded"]):
                 count += self.add(*entry)
         if manual or count:
             return f"Scan complete · {count} new games"
 
-    def cache_media(self, info):
-        appid = info["steam"]
+    def cache_media(self, info, preview=None):
+        appid = info.get("steam") or "gog-" + info["gog"]
         base = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + appid + "/"
         urls = {
             "art": base + "library_hero.jpg",
@@ -279,12 +449,18 @@ class Orbit:
             "cover": base + "library_600x900.jpg",
             "header": info.pop("image"),
         }
+        urls.update(info.get("sources", {}))
         urls.update({f"shot{i}": url for i, url in enumerate(info.pop("shots"))})
 
         def download(pair):
             key, url = pair
             if not url.startswith("https://") or not url.split("/")[2].endswith(
-                (".steamstatic.com", ".akamaihd.net", ".steamcontent.com")
+                (
+                    ".steamstatic.com",
+                    ".akamaihd.net",
+                    ".steamcontent.com",
+                    ".gog-statics.com",
+                )
             ):
                 return ""
             file = (
@@ -305,6 +481,8 @@ class Orbit:
                     ) as tmp:
                         tmp.write(raw)
                     Path(tmp.name).replace(file)
+                if preview and key in ("art", "cover"):
+                    preview(key, file.as_uri())
                 return file.as_uri()
             except Exception:
                 return ""
@@ -320,52 +498,200 @@ class Orbit:
             mediaVersion=1,
         )
 
-    def match(self, g, appid=""):
-        info = metadata(g["title"], appid)
-        if info:
-            self.cache_media(info)
+    def get(self, i):
         with self.lock:
-            if g in self.games():
-                self.edit(g["id"], matched=True, **info)
-        return (
-            "Matched " + info["title"]
-            if info
-            else "No exact match · enter a Steam app ID in game settings"
-        )
+            return dict(
+                json.loads(
+                    self.db.execute(
+                        "SELECT data FROM games WHERE id=?", (i,)
+                    ).fetchone()[0]
+                ),
+                id=i,
+            )
+
+    def refresh(self, i, query="", manual=False, choice=None):
+        g = self.get(i)
+        stamp = str(time.time_ns())
+        self.edit(i, stamp=stamp, looking=True)
+
+        def put(**changes):
+            with self.lock:
+                if self.get(i).get("stamp") == stamp:
+                    self.edit(i, **changes)
+
+        try:
+            title = query or g.get("original") or g["title"]
+            upgrade = not manual and (g.get("steam") or g.get("gog"))
+            if choice is None and not upgrade:
+                items = lookup(clean_title(title))
+                put(candidates=items, searchTerm=title)
+                # Steam's search endpoint omits release dates.
+                exact = [
+                    x for x in items if normal(x["title"]) == normal(clean_title(title))
+                ]
+
+                def details(item):
+                    try:
+                        d = steam_details(item["steam"])
+                        return item | {
+                            k: d.get(k, "") for k in ("released", "developer", "genre")
+                        }
+                    except Exception:
+                        return item
+
+                targets = [
+                    x
+                    for x in (items if manual or not exact else exact)
+                    if x.get("steam")
+                ][:5]
+                with ThreadPoolExecutor(3) as pool:
+                    for old, new in zip(targets, pool.map(details, targets)):
+                        items[items.index(old)] = new
+                put(candidates=items, reviewed=True, retry=0)
+                if manual:
+                    return
+                choice = match_choice(title, items)
+                if not choice:
+                    return
+            if upgrade:
+                choice = {"steam": g["steam"]} if g.get("steam") else g["gogSource"]
+            info = enrich(choice)
+            if not info:
+                raise ValueError("No details for this edition")
+            source = choice if choice.get("gog") else None
+            if not upgrade:
+                saved = fields(g) | {"gogSource": g.get("gogSource")}
+                text = fields(info)
+                text["shots"] = []
+                if not manual:
+                    if g.get("art"):
+                        text["art"] = g["art"]
+                    if g.get("genre"):
+                        text["genre"] = g["genre"]
+                put(
+                    **text,
+                    gogSource=source,
+                    previous=saved,
+                    original=g.get("original", g["title"]),
+                    reviewed=True,
+                    paused=False,
+                    matched=True,
+                )
+            custom = (
+                not manual
+                and g.get("art")
+                and not g["art"].startswith((self.base / "art").as_uri() + "/")
+            )
+
+            def preview(key, value):
+                if custom and key == "art":
+                    return
+                if value and (not upgrade or not g.get(key)):
+                    put(**{key: value})
+
+            self.cache_media(info, preview)
+            updates = {
+                k: info[k]
+                for k in ("art", "logo", "shots", "cover", "mediaVersion")
+                if not upgrade or not g.get(k) or k == "mediaVersion"
+            }
+            if custom:
+                updates.pop("art", None)
+            put(**updates, retry=0 if info["art"] else time.time() + 1800)
+            if manual:
+                return "Matched " + info["title"]
+        except Exception as e:
+            put(retry=time.time() + 300, reviewed=False)
+            if manual:
+                raise
+            self.notify(f"Lookup for {g['title']} failed · {e}")
+        finally:
+            put(looking=False)
+
+    def undo(self, i):
+        old = self.get(i).get("previous")
+        if old:
+            self.edit(i, **old, previous=None, stamp="", looking=False, paused=True)
 
     def bulk(self):
-        for g in self.games():
-            if not self.cfg["online"]:
-                break
+        def worker(g):
             if (
-                (not g.get("matched") or (g.get("steam") and not g.get("mediaVersion")))
-                and not g["hidden"]
-                and g.get("retry", 0) < time.time()
+                self.cfg["online"]
+                and pending(self.get(g["id"]))
+                and not excluded(g["path"], self.cfg["excluded"])
             ):
+                self.refresh(g["id"])
+
+        items = sorted(self.games(), key=lambda g: g["id"] != self.cfg.get("selected"))
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(worker, items))
+
+    def save_folder(self, g):
+        if g.get("saveDir"):
+            return Path(g["saveDir"])
+        folder = Path(g["path"]).parent
+        prefix = (
+            self.base / "prefixes" / str(g["id"]) if g.get("isolated") else self.shared
+        )
+        user = prefix / "drive_c/users/steamuser"
+        roots = [
+            user / "Documents/My Games",
+            user / "Saved Games",
+            user / "Documents",
+            user / "AppData/Local",
+            user / "AppData/Roaming",
+            user / "AppData/LocalLow",
+            Path.home() / ".local/share",
+            Path.home() / ".config/unity3d",
+        ]
+        candidates = [
+            folder / x
+            for x in (
+                "Saves",
+                "saves",
+                "Save",
+                "save",
+                "Saved/SaveGames",
+                "UserData/Saves",
+            )
+        ]
+        names = {normal(g["title"]), normal(g.get("original", ""))} - {""}
+        for root in roots:
+            if root.is_dir():
                 try:
-                    if g.get("steam"):
-                        info = metadata(g["title"], g["steam"])
-                        updates = {"mediaVersion": 1}
-                        if info:
-                            self.cache_media(info)
-                            updates.update(
-                                {k: info[k] for k in ("logo", "shots", "cover")}
-                            )
-                            if (
-                                not g.get("art")
-                                or g["art"]
-                                == (self.base / "art" / (g["steam"] + ".jpg")).as_uri()
-                            ):
-                                updates["art"] = info["art"] or g.get("art", "")
-                        with self.lock:
-                            if g in self.games():
-                                self.edit(g["id"], **updates)
-                    else:
-                        self.match(g)
-                except Exception as e:
-                    self.edit(g["id"], retry=time.time() + 3600)
-                    self.notify(f"Metadata for {g['title']} unavailable · {e}")
-                time.sleep(1)
+                    candidates.extend(
+                        p for p in root.iterdir() if normal(p.name) in names
+                    )
+                except OSError:
+                    continue
+        for p in candidates:
+            if p.is_dir():
+                return p / "Saved/SaveGames" if (p / "Saved/SaveGames").is_dir() else p
+
+    def backup_saves(self, i):
+        g = self.get(i)
+        root = self.save_folder(g)
+        if not root or not root.is_dir():
+            raise ValueError("Select an existing save folder first")
+        root = root.resolve()
+        dest = self.base / "save-backups" / str(i)
+        if dest.resolve().is_relative_to(root) or root.is_relative_to(
+            (self.base / "save-backups").resolve()
+        ):
+            raise ValueError("Choose only the game save directory")
+        dest.mkdir(exist_ok=True, parents=True)
+        name = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns()%1000000}.zip"
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            archive = Path(tmp) / name
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
+                for p in root.rglob("*"):
+                    if not p.is_symlink() and p.is_file():
+                        out.write(p, p.relative_to(root))
+                if not out.namelist():
+                    raise ValueError("No save files found")
+            archive.rename(dest / name)
+        self.edit(i, lastBackup=name)
+        return "Save backup created · " + name
 
     def versions(self):
         folders = [
@@ -531,12 +857,7 @@ class Orbit:
                 self.cfg["online"]
                 and "metadata" not in self.jobs
                 and any(
-                    (
-                        not g.get("matched")
-                        or (g.get("steam") and not g.get("mediaVersion"))
-                    )
-                    and not g["hidden"]
-                    and g.get("retry", 0) < time.time()
+                    pending(g) and not excluded(g["path"], self.cfg["excluded"])
                     for g in self.games()
                 )
             ):
@@ -557,7 +878,10 @@ class Orbit:
             return dict(
                 cfg=self.cfg.copy(),
                 gpu=self.gpu,
-                games=self.games(),
+                games=[
+                    dict(g, excluded=excluded(g["path"], self.cfg["excluded"]))
+                    for g in self.games()
+                ],
                 versions=self.versions(),
                 jobs=self.jobs.copy(),
                 playing=self.playing,

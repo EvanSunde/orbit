@@ -90,7 +90,12 @@ let state,
 const game = () => state.games.find((g) => g.id === selected),
   sessions = (i) => state.sessions.filter((s) => !i || s[0] === i),
   sum = (ss) => ss.reduce((n, s) => n + s[2], 0),
-  total = (i) => sum(sessions(i)),
+  total = (i) =>
+    sum(sessions(i)) +
+    state.games.reduce(
+      (sum, g) => sum + (!i || g.id === i ? g.priorSeconds || 0 : 0),
+      0,
+    ),
   latest = (i) => sessions(i)[0]?.[1] || 0;
 function toast(m) {
   clearTimeout(timer);
@@ -115,8 +120,9 @@ function poll() {
     busy = !!data.jobs.runtime;
     runner = cfg.runner.split("/").pop();
     ready = data.versions.includes(cfg.runner) && data.tools["umu-run"];
-    games = data.games.filter((g) => !g.hidden);
+    games = data.games.filter((g) => !g.hidden && !g.excluded);
     render();
+    results();
   });
 }
 const tool = (name, action, img, c = "") =>
@@ -140,7 +146,7 @@ let filtered = [],
   starred = false,
   shot = 0;
 const tags = (g) =>
-  [g.collection, ...(g.genre || "").split(", ")].filter(Boolean);
+  [g.collection, ...(g.genre || "").split(/,\s*/)].filter(Boolean);
 function render() {
   const order = (a, b) =>
     sort === "Recent"
@@ -193,6 +199,9 @@ function render() {
           : '<span class="thumb">' + icon("gamepad-2") + "</span>") +
         "<span>" +
         esc(o.title) +
+        (games.some((v) => v.id !== o.id && v.title === o.title)
+          ? " · " + esc(o.released?.match(/\d{4}/)?.[0] || o.id)
+          : "") +
         "</span>" +
         (o.id === state.playing
           ? icon("play")
@@ -271,7 +280,7 @@ function render() {
   }
   const next = JSON.stringify([
     g,
-    Math.floor(total(selected) / 60),
+    state.playing === selected ? 0 : total(selected),
     latest(selected),
     !!busy,
     state.playing,
@@ -281,8 +290,16 @@ function render() {
     ready,
   ]);
   if (gameKey !== next) {
+    const changed = $("section").dataset.selected !== String(selected);
+    $("section").dataset.selected = String(selected);
     gameKey = next;
+    const focus = document.activeElement?.dataset.a;
     $("section").innerHTML = g ? detail(g) : empty();
+    if (focus && document.body.classList.contains("pad"))
+      Array.from(document.querySelectorAll("section button"))
+        .find((b) => b.dataset.a === focus)
+        ?.focus({ preventScroll: true });
+    if (!changed && $("article")) $("article").style.animation = "none";
     const logo = $(".logo");
     if (logo) logo.onerror = () => logo.remove();
   }
@@ -322,7 +339,11 @@ function empty() {
   return (
     '<div class="empty"><h1>Your library</h1>' +
     para("Choose a games folder to start scanning, or add a single game.") +
-    toggle("Look up game titles and artwork on Steam", "online", cfg.online) +
+    toggle(
+      "Look up game titles and artwork on GOG and Steam",
+      "online",
+      cfg.online,
+    ) +
     '<div class="flex">' +
     primary("Add folder", "root", "folder-plus") +
     btn("Add game", "add", "plus") +
@@ -344,7 +365,7 @@ function detail(g) {
           : date(played);
   const meta = [
     g.released?.match(/\d{4}/)?.[0],
-    ...(g.genre || "").split(", ").slice(0, 3),
+    ...(g.genre || "").split(/,\s*/),
   ].filter(Boolean);
   const info = (i, t, v) =>
     '<div class="fact">' +
@@ -379,13 +400,29 @@ function detail(g) {
       g.favorite ? "on" : "",
     ) +
     tool("Game settings", "edit:" + g.id, "settings") +
+    tool("Open saves", "saves", "folder-open") +
+    tool("Back up saves", "saveBackup", "archive") +
     tool("More", "more", "ellipsis") +
     '<div class="facts">' +
-    info("clock-3", "Playtime", duration(total(g.id))) +
+    info("clock-3", "Playtime", playtime(g.id)) +
     info("history", "Last played", when) +
     '</div></div><div class="summary">' +
     (meta.length
       ? '<div class="meta">' + meta.map(esc).join("<i></i>") + "</div>"
+      : "") +
+    (!g.art || g.paused
+      ? '<div class="resolve">' +
+        (g.looking
+          ? '<span class="finding">Finding artwork…</span>'
+          : btn(
+              g.candidates?.length
+                ? "Review matches (" + g.candidates.length + ")"
+                : "Find artwork",
+              "find",
+              "images",
+            )) +
+        (!cfg.online ? btn("Enable automatic lookup", "enable") : "") +
+        "</div>"
       : "") +
     para(g.description || g.developer || "") +
     "</div>" +
@@ -405,7 +442,10 @@ function detail(g) {
           .join("") +
         "</div>"
       : "") +
-    "</article>"
+    '<div class="below">' +
+    plain("Match game", "find", "images") +
+    (g.previous ? plain("Undo match", "undo", "undo-2") : "") +
+    "</div></article>"
   );
 }
 function go(p) {
@@ -623,10 +663,17 @@ function settings() {
         "</div>" +
         toggle("Scan folders every minute", "watch", cfg.watch) +
         toggle(
-          "Send unmatched titles to Steam for metadata and artwork",
+          "Send unmatched titles to GOG and Steam for metadata and artwork",
           "online",
           cfg.online,
         ),
+    ) +
+    panel(
+      "Excluded folders",
+      btn("Exclude folder", "exclude", "folder-plus") +
+        cfg.excluded
+          .map((p, i) => line(esc(p), btn("Include", "include:" + i)))
+          .join(""),
     ) +
     panel(
       "Environment",
@@ -653,8 +700,14 @@ function edit() {
   let g = game();
   modal(
     "Game settings",
-    field("Title", "title", g.title) +
+    btn("Find artwork and editions", "find", "images") +
+      field("Title", "title", g.title) +
       field("Executable", "path", g.path, "exe") +
+      field(
+        "Hours played outside Orbit",
+        "priorHours",
+        (g.priorSeconds || 0) / 3600,
+      ) +
       field("Local artwork (file URL)", "art", g.art, "art") +
       '<div class="split">' +
       field("Genres (comma separated)", "genreEdit", g.genre) +
@@ -691,7 +744,7 @@ function edit() {
           g.steam,
         ) +
           para("Matching replaces saved metadata. Save other edits first.") +
-          btn("Match on Steam", "match", "search"),
+          btn("Match on GOG and Steam", "match", "search"),
       ),
   );
 }
@@ -710,7 +763,7 @@ function setup() {
       ) +
       toggle("Keep GE-Proton updated daily", "autoSetup", true, true) +
       toggle(
-        "Look up game titles and artwork on Steam",
+        "Look up game titles and artwork on GOG and Steam",
         "onlineSetup",
         true,
         true,
@@ -733,7 +786,27 @@ document.addEventListener("click", (e) => {
   const close = () => dialog.close(),
     val = (id) => $("#" + id).value.trim(),
     checked = (id) => $("#" + id).checked;
-  if (a === "go") go(x);
+  if (a === "find") findGame();
+  else if (a === "lookup" || a === "restart") {
+    const term =
+      a === "restart" ? game().original || game().title : val("term");
+    if (term) {
+      $("#term").value = term;
+      send("search", [selected, term]);
+    }
+  } else if (a === "pick") {
+    close();
+    send("pick", [selected, +x]);
+  } else if (a === "undo") {
+    close();
+    send("undo", selected);
+  } else if (a === "enable") send("config", { online: true });
+  else if (["chooseSaves", "saves", "saveBackup"].includes(a)) {
+    close();
+    send(a, selected);
+  } else if (a === "include")
+    send("config", { excluded: cfg.excluded.filter((_, i) => i !== +x) });
+  else if (a === "go") go(x);
   else if (a === "game") choose(+x);
   else if (a === "stars") {
     starred = !starred;
@@ -768,7 +841,11 @@ document.addEventListener("click", (e) => {
         primary("Add folder", "root", "folder-plus") +
         btn("Add game", "add", "plus") +
         "</div>" +
-        toggle("Look up artwork and details on Steam", "online", cfg.online),
+        toggle(
+          "Look up artwork and details on GOG and Steam",
+          "online",
+          cfg.online,
+        ),
     );
   else if (a === "more") {
     const g = game();
@@ -780,8 +857,23 @@ document.addEventListener("click", (e) => {
           "open:" + g.path.slice(0, g.path.lastIndexOf("/")),
           "folder-open",
         ) +
+        btn("Match game", "find", "images") +
         btn("Hide game", "hide") +
         "</div>" +
+        panel(
+          "Game saves",
+          para(
+            g.saveDir ||
+              "Detect automatically or choose the save directory once.",
+          ) +
+            '<div class="flex">' +
+            btn("Choose folder", "chooseSaves", "folder-search") +
+            (g.lastBackup
+              ? btn("View backups", "open:save-backups/" + selected, "archive")
+              : "") +
+            "</div>" +
+            para(g.lastBackup || ""),
+        ) +
         para(g.developer || "") +
         para(g.path),
     );
@@ -836,11 +928,27 @@ document.addEventListener("click", (e) => {
       $("#title").reportValidity();
       return;
     }
+    const hours = Number(val("priorHours"));
+    if (!Number.isFinite(hours) || hours < 0 || hours > 1e6) {
+      $("#priorHours").setCustomValidity("Enter hours as a positive number");
+      $("#priorHours").reportValidity();
+      return;
+    }
+    fields.priorSeconds = Math.round(3600 * hours);
     if (fields.title !== game().title) fields.logo = "";
+    fields.genre = [
+      ...new Set(
+        fields.genre
+          .split(",")
+          .map((v) => v.trim())
+          .filter(Boolean),
+      ),
+    ].join(", ");
     send("edit", fields);
     close();
   } else if (a === "match") {
-    send("match", [game(), val("steam")]);
+    if (!val("steam")) return findGame();
+    send("pick", [selected, val("steam")]);
     close();
   } else if (a === "art" || a === "exe")
     send(a, null, (r) => {
@@ -898,6 +1006,8 @@ $(".search input").oninput = (e) => {
 };
 document.onkeydown = (e) => {
   if (dialog.open) {
+    if (e.key === "Enter" && e.target.id === "term")
+      return $('[data-a="lookup"]').click();
     if ($(".full") && ["ArrowRight", "ArrowLeft"].includes(e.key))
       gallery(shot + (e.key === "ArrowRight" ? 1 : -1));
     return;
@@ -939,5 +1049,189 @@ $("nav").oncontextmenu = (e) => {
 new QWebChannel(qt.webChannelTransport, (ch) => {
   bridge = ch.objects.orbit;
   poll();
-  setInterval(poll, 1300);
+  setInterval(poll, 750);
 });
+let resultKey = "",
+  padIndex = 0;
+function results() {
+  if (!$("#matches")) return;
+  const g = game(),
+    key = JSON.stringify([
+      g.candidates,
+      g.looking,
+      g.previous,
+      state.jobs.lookup,
+    ]);
+  if (resultKey === key) return;
+  resultKey = key;
+  $("#matches").innerHTML =
+    (g.looking || state.jobs.lookup
+      ? '<div class="finding">Searching catalogs…</div>'
+      : "") +
+    (g.candidates || [])
+      .map(
+        (o, i) =>
+          '<button class="edition" data-a="pick:' +
+          i +
+          '" ' +
+          (state.jobs.lookup || g.looking ? "disabled" : "") +
+          "><div><b>" +
+          esc(o.title) +
+          "</b><small>" +
+          esc([o.developer, o.genre].filter(Boolean).join(" · ")) +
+          "</small></div><div><b>" +
+          esc(o.released || "—") +
+          "</b><small>" +
+          esc(o.gog ? "GOG · " + o.gog : "Steam · " + o.steam) +
+          "</small></div></button>",
+      )
+      .join("") +
+    (!g.candidates?.length && !g.looking && !state.jobs.lookup
+      ? para("Try another title or enter a Steam app ID in game settings.")
+      : "");
+}
+function findGame() {
+  const g = game();
+  resultKey = "";
+  modal(
+    "Match game",
+    '<div class="row"><input id="term" aria-label="Game title" value="' +
+      esc(g.searchTerm || g.original || g.title) +
+      '">' +
+      primary("Search", "lookup", "search") +
+      '</div><div class="flex">' +
+      btn("Start over", "restart", "rotate-ccw") +
+      (g.previous ? btn("Undo match", "undo", "undo-2") : "") +
+      '</div><div id="matches"></div>',
+  );
+  results();
+  if (!g.candidates && !g.looking) send("search", [selected, $("#term").value]);
+}
+function playtime(i) {
+  let seconds = total(i);
+  if (state.playing === i && latest(i))
+    seconds += Math.max(
+      0,
+      Math.floor(Date.now() / 1000) - latest(i) - sessions(i)[0][2],
+    );
+  return state.playing === i
+    ? Math.floor(seconds / 3600) +
+        "h " +
+        String(Math.floor(seconds / 60) % 60).padStart(2, "0") +
+        "m " +
+        String(seconds % 60).padStart(2, "0") +
+        "s"
+    : duration(seconds);
+}
+setInterval(() => {
+  if (state?.playing && $(".fact b"))
+    $(".fact b").textContent = playtime(selected);
+}, 500);
+window.orbitPad = (key) => {
+  if (!state || state.playing) return;
+  document.body.classList.add("pad");
+  if (key === "back") {
+    if (dialog.open) dialog.close();
+    else go("Library");
+    return;
+  }
+  if (dialog.open && $(".full") && ["left", "right"].includes(key)) {
+    gallery(shot + (key === "left" ? -1 : 1));
+    return;
+  }
+  const library = !dialog.open && page === "Library" && game();
+  if (library) {
+    if (key === "favorite") return $(".controls [data-a=favorite]").click();
+    if (key === "options") return edit();
+    if (key === "menu") return go("Settings");
+    if (key === "up" || key === "down") {
+      padIndex = 0;
+      const i = filtered.findIndex((g) => g.id === selected);
+      choose(
+        filtered[
+          (i + (key === "up" ? -1 : 1) + filtered.length) % filtered.length
+        ].id,
+      );
+      $(".controls button")?.focus();
+      return;
+    }
+  }
+  const scope = dialog.open ? dialog : $("section");
+  const buttons = [
+    ...scope.querySelectorAll(
+      "button:not(:disabled),summary,input[type=checkbox],select",
+    ),
+  ].filter((b) => b.offsetWidth);
+  if (!buttons.length) return;
+  const focus = buttons.indexOf(document.activeElement);
+  if (key === "accept") {
+    const b = buttons[Math.max(0, focus)];
+    if (b.tagName === "SELECT") {
+      b.selectedIndex = (b.selectedIndex + 1) % b.options.length;
+      b.dispatchEvent(new Event("change", { bubbles: true }));
+    } else b.click();
+    return;
+  }
+  if (!["left", "right", "up", "down"].includes(key)) return;
+  padIndex =
+    (Math.max(0, focus) +
+      (["left", "up"].includes(key) ? -1 : 1) +
+      buttons.length) %
+    buttons.length;
+  buttons[padIndex].focus({ preventScroll: true });
+  buttons[padIndex].scrollIntoView({ block: "nearest" });
+};
+document.addEventListener("pointerdown", (e) => {
+  document.body.classList.remove("pad");
+  const b = e.target.closest("button");
+  if (
+    !b ||
+    b.disabled ||
+    matchMedia("(prefers-reduced-motion: reduce)").matches
+  )
+    return;
+  const r = b.getBoundingClientRect();
+  const pulse = document.createElement("i");
+  pulse.className = "pulse";
+  pulse.style.left = e.clientX - r.left + "px";
+  pulse.style.top = e.clientY - r.top + "px";
+  b.append(pulse);
+  setTimeout(() => pulse.remove(), 450);
+});
+// Surface the action immediately, including for gamepad focus.
+const hint = document.createElement("div");
+hint.className = "hint";
+document.body.append(hint);
+function showHint(e) {
+  const b = e.target.closest(
+    ".controls .tool,footer .tool,#filters .tool,#brand .tool",
+  );
+  if (!b || !b.isConnected || dialog.open) return;
+  const r = b.getBoundingClientRect();
+  hint.textContent = b.getAttribute("aria-label") || b.title;
+  hint.style.top = (r.top > 60 ? r.top - 37 : r.bottom + 7) + "px";
+  hint.style.left =
+    Math.max(
+      8,
+      Math.min(
+        innerWidth - hint.offsetWidth - 8,
+        r.left + r.width / 2 - hint.offsetWidth / 2,
+      ),
+    ) + "px";
+  hint.classList.add("visible");
+}
+for (const event of ["pointerover", "focusin"])
+  document.addEventListener(event, showHint);
+for (const event of [
+  "pointerout",
+  "focusout",
+  "pointerdown",
+  "click",
+  "scroll",
+  "keydown",
+])
+  document.addEventListener(
+    event,
+    () => hint.classList.remove("visible"),
+    true,
+  );

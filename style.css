@@ -665,3 +665,243 @@ code {
 .title h1 {
   overflow-wrap: anywhere;
 }
+button {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition:
+    background 0.18s,
+    color 0.18s,
+    box-shadow 0.2s,
+    transform 0.18s cubic-bezier(0.2, 0.85, 0.36, 1.6),
+    border-color 0.18s;
+}
+button:hover:not(:disabled) {
+  border-color: #ffffff50;
+  transform: translateY(-2px);
+}
+button:active:not(:disabled) {
+  transform: scale(0.94);
+  transition-duration: 0.065s;
+}
+button:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+button.tool:hover .icon {
+  opacity: 1;
+  transform: scale(1.15);
+}
+.icon {
+  transition:
+    transform 0.25s,
+    opacity 0.18s;
+}
+button[data-a^="edit"]:hover .icon,
+button[data-a="scan"]:hover .icon {
+  transform: rotate(70deg);
+}
+button.entry:hover {
+  transform: none;
+}
+.entry .thumb {
+  transition: transform 0.24s;
+}
+.entry:hover .thumb {
+  transform: scale(1.11);
+}
+.controls .primary {
+  overflow: hidden;
+  box-shadow: 0 5px 24px color-mix(in srgb, var(--accent) 15%, transparent);
+}
+.controls .primary:hover {
+  box-shadow: 0 5px 26px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.primary:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 32%,
+    #ffffff68 48%,
+    transparent 64%
+  );
+  transform: translateX(-110%);
+  transition: transform 0.55s;
+}
+.primary:hover:before {
+  transform: translateX(110%);
+}
+.primary:hover img {
+  transform: translateX(3px);
+}
+.pulse {
+  position: absolute;
+  pointer-events: none;
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  background: #ffffff40;
+  animation: ripple 0.42s ease-out both;
+}
+@keyframes ripple {
+  from {
+    transform: translate(-50%, -50%) scale(0);
+  }
+  to {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
+  }
+}
+dialog[open] {
+  animation: pop 0.22s ease-out;
+}
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(9px);
+  }
+}
+#term {
+  flex: 1;
+}
+.edition {
+  width: 100%;
+  justify-content: space-between;
+  text-align: left;
+  margin-top: 7px;
+  white-space: normal;
+}
+.edition div:last-child {
+  text-align: right;
+  flex: none;
+}
+.edition small {
+  display: block;
+  margin-top: 4px;
+}
+.edition:hover b,
+.below button:hover {
+  color: var(--accent);
+}
+.finding {
+  font-size: 13px;
+  color: var(--accent);
+  animation: shine 1.4s ease-in-out infinite alternate;
+}
+@keyframes shine {
+  to {
+    opacity: 0.5;
+  }
+}
+.resolve,
+.below {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin: 16px 0;
+}
+.below button {
+  padding: 6px;
+  color: #aab7c6;
+  font-size: 12px;
+}
+.meta {
+  flex-wrap: wrap;
+}
+.fact {
+  white-space: nowrap;
+}
+.controls {
+  flex-wrap: wrap;
+}
+.controls .tool {
+  width: 40px;
+  height: 40px;
+}
+.controls .primary {
+  height: 42px;
+}
+.controls .tool:hover {
+  background: #ffffff33;
+}
+.controls .tool.on img {
+  animation: pop 0.3s ease;
+}
+.gallery button:hover {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.layer > img {
+  animation: drift 1.2s ease-out;
+}
+@keyframes drift {
+  from {
+    transform: scale(1.025);
+  }
+}
+@media (max-width: 1150px) {
+  .controls {
+    gap: 5px;
+  }
+  .controls .tool {
+    width: 33px;
+    height: 36px;
+  }
+  .controls .primary {
+    width: 110px;
+    height: 36px;
+  }
+  .facts {
+    gap: 12px;
+    margin-left: 6px;
+  }
+  .fact .icon {
+    display: none;
+  }
+  .fact b {
+    font-size: 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *:before {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+body.pad button:focus,
+body.pad select:focus,
+body.pad summary:focus {
+  outline: 2px solid white;
+  outline-offset: 2px;
+  box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+button.tool[data-a="saveBackup"]:hover .icon,
+button.tool[data-a="saves"]:hover .icon {
+  transform: scale(1.16) rotate(-8deg);
+}
+.hint {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  border-radius: 5px;
+  padding: 6px 10px;
+  background: #101720f7;
+  color: white;
+  font-size: 12px;
+  opacity: 0;
+  transform: translateY(3px);
+  transition:
+    opacity 0.14s,
+    transform 0.14s;
+  box-shadow: 0 3px 15px #0004;
+}
+.hint.visible {
+  opacity: 1;
+  transform: none;
+  transition-delay: 0.22s;
+}

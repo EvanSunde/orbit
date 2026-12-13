@@ -89,6 +89,63 @@ class Library(unittest.TestCase):
         self.assertEqual(game["title"], "Custom name")
         self.assertEqual(game["art"], "file:///custom.jpg")
 
+    def test_exclusions(self):
+        root = self.root / "games"
+        for name in ("A", "B"):
+            (root / name).mkdir(parents=True)
+            (root / name / "play.exe").touch()
+        self.app.save(roots=[str(root)], excluded=[str(root / "B")])
+        self.app.scan()
+        self.assertEqual([g["title"] for g in self.app.games()], ["A"])
+        self.app.save(excluded=[])
+        self.app.scan()
+        self.assertEqual(len(self.app.games()), 2)
+
+    def test_save_zip(self):
+        import zipfile
+
+        game = self.root / "Sample"
+        saves = game / "Saves"
+        saves.mkdir(parents=True)
+        (saves / "profile").write_text("saved")
+        (saves / "outside").symlink_to(self.app.base / "library.db")
+        self.app.add("1", "Test", str(game / "game.exe"))
+        self.app.backup_saves(1)
+        with zipfile.ZipFile(
+            self.app.base / "save-backups/1" / self.app.get(1)["lastBackup"]
+        ) as f:
+            self.assertEqual(f.namelist(), ["profile"])
+            self.assertEqual(f.read("profile"), b"saved")
+
+    def test_editions(self):
+        from engine import match_choice
+
+        items = [
+            dict(title="Game", released="2001"),
+            dict(title="Game", released="2023"),
+        ]
+        self.assertIsNone(match_choice("Game", items))
+        self.assertEqual(match_choice("Game (2023)", items), items[1])
+
+    def test_recover_failed_legacy_match_and_undo(self):
+        from engine import pending
+
+        self.app.add("sample", "Unmatched", "/sample.exe")
+        self.app.edit(1, matched=True, priorSeconds=200)
+        self.assertTrue(pending(self.app.get(1)))
+        with patch(
+            "engine.enrich",
+            return_value=dict(
+                title="Matched", genre="RPG, Action", steam="1", image="", shots=[]
+            ),
+        ), patch("engine.fetch", side_effect=OSError()):
+            self.app.refresh(1, manual=True, choice=dict(steam="1"))
+        self.assertEqual(self.app.get(1)["title"], "Matched")
+        self.app.undo(1)
+        self.assertEqual(self.app.get(1)["title"], "Unmatched")
+        self.assertEqual(self.app.get(1)["priorSeconds"], 200)
+        self.assertFalse(pending(self.app.get(1)))
+
     def test_timer(self):
         self.app.run(dict(id=1, path="/bin/sleep", args="1"))
         self.assertGreaterEqual(self.app.snapshot()["sessions"][0][2], 1)

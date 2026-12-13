@@ -58,8 +58,38 @@ class Bridge(QObject):
                 core.task("gpu", "Checking Vulkan", core.vulkan)
             elif a == "scan":
                 core.task("scan", "Scanning folders", core.scan, True)
-            elif a == "match":
-                core.task("lookup", "Looking up Steam", core.match, *x)
+            elif a == "search":
+                core.task("lookup", "Finding editions", core.refresh, x[0], x[1], True)
+            elif a == "pick":
+                i, n = x
+                item = (
+                    core.get(i)["candidates"][n] if isinstance(n, int) else {"steam": n}
+                )
+                core.task("lookup", "Loading artwork", core.refresh, i, "", True, item)
+            elif a == "undo":
+                core.undo(x)
+            elif a == "exclude":
+                folder = QFileDialog.getExistingDirectory(
+                    window, "Exclude folder from Orbit"
+                )
+                if folder:
+                    core.save(excluded=sorted(set(core.cfg["excluded"] + [folder])))
+            elif a in ("saves", "chooseSaves", "saveBackup"):
+                folder = core.save_folder(core.get(x))
+                if a == "chooseSaves" or not folder or not folder.is_dir():
+                    path = QFileDialog.getExistingDirectory(
+                        window, "Select this game's save folder"
+                    )
+                    if not path:
+                        return ""
+                    core.edit(x, saveDir=path)
+                    folder = core.save_folder(core.get(x))
+                if a == "saveBackup":
+                    core.task("runtime", "Backing up saves", core.backup_saves, x)
+                elif a == "saves":
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+                else:
+                    core.notify("Saved location · " + str(folder))
             elif a == "play":
                 core.task(
                     "runtime",
@@ -122,5 +152,26 @@ if __name__ == "__main__":
     timer.timeout.connect(core.tick)
     timer.start(4000)
     core.tick()
+    from controller import Gamepad
+
+    try:
+        pad = Gamepad()
+
+        def read_pad():
+            action = pad.read(
+                window.isActiveWindow()
+                and not core.playing
+                and not QApplication.activeModalWidget()
+            )
+            if action:
+                window.page().runJavaScript(
+                    "window.orbitPad?.(" + json.dumps(action) + ")"
+                )
+
+        pad_timer = QTimer()
+        pad_timer.timeout.connect(read_pad)
+        pad_timer.start(30)
+    except OSError as e:
+        core.notify(str(e))
     window.show()
     app.exec()
