@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit
+GenericName=Game Launcher
+Comment=Manage games and a shared GE-Proton environment
+Exec=orbit-launcher
+Icon=orbit-launcher
+Terminal=false
+Categories=Game;
+Keywords=Gaming;Proton;UMU;
