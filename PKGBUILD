@@ -1,5 +1,5 @@
 pkgname=orbit-launcher
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Personal game library and GE-Proton launcher"
 arch=('x86_64')

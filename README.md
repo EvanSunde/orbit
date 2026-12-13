@@ -1,4 +1,4 @@
-# Orbit 0.3.0
+# Orbit 0.4.0
 
 Personal game launcher for x86-64 Arch Linux. Uses Python, PySide6, Qt WebEngine and SQLite. No account or server is required.
 
@@ -7,7 +7,7 @@ Personal game launcher for x86-64 Arch Linux. Uses Python, PySide6, Qt WebEngine
 Enable the official [multilib] repository in /etc/pacman.conf for umu-launcher. Ensure the Include line under it is enabled too. Update Arch and install the local package from its download directory.
 
     sudo pacman -Syu
-    sudo pacman -U ./orbit-launcher-0.3.0-1-x86_64.pkg.tar.zst
+    sudo pacman -U ./orbit-launcher-0.4.0-1-x86_64.pkg.tar.zst
 
 The package is an unsigned local build. Alternatively extract the source archive, install base-devel, enter the orbit directory and run makepkg -si as a regular user. The local PKGBUILD reads the accompanying files, so keep the folder intact. For a development run, install the dependencies listed in PKGBUILD and run python3 orbit.py. Run the offline tests with python3 -m unittest -v.
 
@@ -25,6 +25,14 @@ Install the appropriate Vulkan drivers for your GPU, including 32-bit support wh
 ## Library controls
 
 Select a game or use the arrow keys. Press Enter to play and Ctrl+K to search. The heart above the list filters favorites. Use the sliders to sort or select a genre or collection. The gear beside Play opens game settings. Expand Launch options to override defaults. Right-click a game for folder access or hiding. Select a screenshot to enlarge it, then use the arrows to browse. Esc closes the viewer or returns from Settings. Existing Steam matches fetch the new art when online matching is enabled.
+
+## Desktop and system tray
+
+Close hides Orbit if your desktop has a system tray. Click the tray icon or launch Orbit again to return to your library. Right-click for recent games, favorites, all games and Quit. Games started here use the same runner, launch options and playtime tracking. Hidden and excluded games stay out of the menu.
+
+Settings → Desktop lets you disable closing to the tray. Without a tray host, closing requests a normal exit. On GNOME, an AppIndicator extension may be needed for tray support.
+
+Press Ctrl+Q or choose Quit Orbit for a full exit. Orbit stops scheduling new work, waits for active games, backups and other tasks, and saves the final session time. Use Cancel quit in the window or tray to stay open. SIGTERM and SIGINT also request a clean exit. Forced termination and desktop logout deadlines can interrupt this process. Before updating, quit Orbit fully.
 
 ## Matching and saves
 

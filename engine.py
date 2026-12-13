@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 def fetch(url):
     return urlopen(
-        Request(url, headers={"User-Agent": "Orbit-Launcher/0.3"}),
+        Request(url, headers={"User-Agent": "Orbit-Launcher/0.4"}),
         timeout=8 if "github" not in url else 25,
     )
 
@@ -80,11 +80,13 @@ def candidate(p):
     return False
 
 
-def discover(root, folders=()):
+def discover(root, folders=(), stopping=lambda: False):
     if excluded(root, folders):
         return
     groups = {}
     for d, dirs, files in os.walk(root):
+        if stopping():
+            return
         dirs[:] = [
             x
             for x in dirs
@@ -343,6 +345,7 @@ class Orbit:
             runner="",
             auto=False,
             watch=True,
+            closeToTray=True,
             online=True,
             excluded=[],
             setup=False,
@@ -354,6 +357,10 @@ class Orbit:
             {k: json.loads(v) for k, v in self.db.execute("SELECT * FROM prefs")}
         )
         self.jobs = {}
+        self.closing = False
+        self.tray_available = False
+        self.tray_revision = 0
+        self.launch_error = None
         self.messages = []
         self.playing = None
         self.scanned = 0
@@ -363,8 +370,50 @@ class Orbit:
             if g.get("looking"):
                 self.edit(g["id"], looking=False)
 
+    def set_closing(self, value):
+        with self.lock:
+            self.closing = value
+            self.tray_revision += 1
+
+    def play(self, i):
+        g = self.get(i)
+        if g["hidden"] or excluded(g["path"], self.cfg["excluded"]):
+            raise ValueError("Game is no longer in the library")
+        self.task("runtime", "Launching", self.run, g)
+
+    def tray_games(self):
+        with self.lock:
+            games = [
+                g
+                for g in self.games()
+                if not g["hidden"] and not excluded(g["path"], self.cfg["excluded"])
+            ]
+            recent = [
+                r[0]
+                for r in self.db.execute(
+                    "SELECT game FROM sessions GROUP BY game ORDER BY MAX(id) DESC"
+                )
+            ]
+        from collections import Counter
+
+        counts = Counter(g["title"] for g in games)
+        rows = []
+        for g in sorted(games, key=lambda g: g["title"].casefold()):
+            title = g["title"]
+            if counts[title] > 1:
+                title += (
+                    " · "
+                    + (year(g.get("released")) or str(g["id"]))
+                    + " · "
+                    + Path(g["path"]).parent.name
+                )
+            rows.append((g["id"], title, g["favorite"]))
+        return rows, recent
+
     def save(self, **values):
         with self.lock:
+            if "excluded" in values:
+                self.tray_revision += 1
             for k, v in values.items():
                 self.db.execute("REPLACE INTO prefs VALUES (?,?)", (k, json.dumps(v)))
                 self.cfg[k] = v
@@ -377,6 +426,9 @@ class Orbit:
 
     def task(self, key, label, fn, *args):
         with self.lock:
+            if self.closing:
+                raise ValueError("Quit pending. Cancel quit to start another task.")
+            self.tray_revision += 1
             if key in self.jobs:
                 raise ValueError("Already busy · " + self.jobs[key])
             self.jobs[key] = label
@@ -387,10 +439,13 @@ class Orbit:
                 if msg:
                     self.notify(msg)
             except Exception as e:
+                if key == "runtime":
+                    self.launch_error = f"{label} failed · {e}"
                 self.notify(f"{label} failed · {e}")
             finally:
                 with self.lock:
                     self.jobs.pop(key)
+                    self.tray_revision += 1
                     if key == "runtime":
                         self.playing = None
 
@@ -405,6 +460,8 @@ class Orbit:
 
     def edit(self, i, **fields):
         with self.lock:
+            if fields.keys() & {"favorite", "title", "hidden", "path", "released"}:
+                self.tray_revision += 1
             data = json.loads(
                 self.db.execute("SELECT data FROM games WHERE id=?", (i,)).fetchone()[0]
             )
@@ -427,6 +484,7 @@ class Orbit:
                 favorite=False,
                 hidden=False,
             )
+            self.tray_revision += 1
             return self.db.execute(
                 "INSERT OR IGNORE INTO games(location,data) VALUES (?,?)",
                 (location, json.dumps(data)),
@@ -435,7 +493,11 @@ class Orbit:
     def scan(self, manual=False):
         count = 0
         for root in self.cfg["roots"]:
-            for entry in discover(Path(root), self.cfg["excluded"]):
+            for entry in discover(
+                Path(root), self.cfg["excluded"], lambda: self.closing
+            ):
+                if self.closing:
+                    break
                 count += self.add(*entry)
         if manual or count:
             return f"Scan complete · {count} new games"
@@ -616,7 +678,8 @@ class Orbit:
     def bulk(self):
         def worker(g):
             if (
-                self.cfg["online"]
+                not self.closing
+                and self.cfg["online"]
                 and pending(self.get(g["id"]))
                 and not excluded(g["path"], self.cfg["excluded"])
             ):
@@ -815,6 +878,7 @@ class Orbit:
             if g:
                 with self.lock:
                     self.playing = g["id"]
+                    self.tray_revision += 1
                     sid = self.db.execute(
                         "INSERT INTO sessions(game,start,seconds) VALUES (?,?,0)",
                         (self.playing, int(time.time())),
@@ -838,6 +902,8 @@ class Orbit:
 
     def tick(self):
         with self.lock:
+            if self.closing:
+                return
             now = time.time()
             if (
                 self.cfg["watch"]
@@ -877,6 +943,8 @@ class Orbit:
             messages, self.messages = self.messages, []
             return dict(
                 cfg=self.cfg.copy(),
+                closing=self.closing,
+                tray=self.tray_available,
                 gpu=self.gpu,
                 games=[
                     dict(g, excluded=excluded(g["path"], self.cfg["excluded"]))

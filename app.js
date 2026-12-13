@@ -117,7 +117,7 @@ function poll() {
     last = r;
     state = data;
     cfg = data.cfg;
-    busy = !!data.jobs.runtime;
+    busy = data.closing || !!data.jobs.runtime;
     runner = cfg.runner.split("/").pop();
     ready = data.versions.includes(cfg.runner) && data.tools["umu-run"];
     games = data.games.filter((g) => !g.hidden && !g.excluded);
@@ -148,6 +148,13 @@ let filtered = [],
 const tags = (g) =>
   [g.collection, ...(g.genre || "").split(/,\s*/)].filter(Boolean);
 function render() {
+  $("#pending").innerHTML = state.closing
+    ? "<span>Orbit will quit after " +
+      esc(Object.values(state.jobs).join(" · ") || "saving") +
+      "</span>" +
+      btn("Cancel quit", "cancelQuit", "undo-2")
+    : "";
+
   const order = (a, b) =>
     sort === "Recent"
       ? latest(b.id) - latest(a.id)
@@ -674,6 +681,22 @@ function settings() {
         cfg.excluded
           .map((p, i) => line(esc(p), btn("Include", "include:" + i)))
           .join(""),
+    ) +
+    panel(
+      "Desktop",
+      toggle("Close window to system tray", "closeToTray", cfg.closeToTray) +
+        para(
+          state.tray
+            ? "Right-click the tray icon to launch games. Ctrl+Q quits Orbit."
+            : "No system tray detected. Closing the window will quit Orbit.",
+        ) +
+        line(
+          "Finish active tasks before exiting",
+          btn(
+            state.closing ? "Cancel quit" : "Quit Orbit",
+            state.closing ? "cancelQuit" : "quit",
+          ),
+        ),
     ) +
     panel(
       "Environment",

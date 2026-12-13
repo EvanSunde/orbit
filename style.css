@@ -905,3 +905,30 @@ button.tool[data-a="saves"]:hover .icon {
   transform: none;
   transition-delay: 0.22s;
 }
+#pending:not(:empty) {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #121d2afa;
+  box-shadow: 0 6px 30px #0006;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 9px 12px 9px 18px;
+  z-index: 14;
+}
+#pending span {
+  max-width: 42vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#pending button {
+  color: var(--accent);
+}
+body:has(#pending:not(:empty)) #job {
+  display: none;
+}
